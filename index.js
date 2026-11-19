@@ -565,33 +565,20 @@ async function handleProviderModelCommand(ctx, text) {
   }
 }
 
-// محتوای پیام (رشته یا آرایه‌ی text/image_url به سبک OpenAI) را به فرمت parts گوگل تبدیل می‌کند
-function toGeminiParts(content) {
-  if (typeof content === "string") return [{ text: content }];
-  if (Array.isArray(content)) {
-    return content.map(part => {
-      if (part.type === "text") return { text: part.text || "" };
-      if (part.type === "image_url") {
-        const url = part.image_url?.url || "";
-        const match = url.match(/^data:(.+?);base64,(.+)$/);
-        if (match) {
-          return { inline_data: { mime_type: match[1], data: match[2] } };
-        }
-        return { text: "[تصویر پشتیبانی نشد]" };
-      }
-      return { text: "" };
-    });
-  }
-  return [{ text: String(content) }];
-}
-
 // ==========================================
 // ۵. فراخوانی API مدل‌ها
 // ==========================================
+// گوگل از مسیر استاندارد OpenAI استفاده می‌کند (نه API نیتیو Gemini):
+// https://generativelanguage.googleapis.com/v1beta/openai/chat/completions
+// کلید Gemini به‌صورت Bearer فرستاده می‌شود و نام مدل بدون پیشوند "models/" است.
+const GOOGLE_OPENAI_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions";
 const MAX_TOKENS = 2048; // جلوگیری از رزرو خودکار حداکثر ظرفیت مدل (که باعث خطای اعتبار/کردیت می‌شود)
-const AI_TIMEOUT = 45000; // برخی مدل‌ها (خصوصاً reasoning) بیش از ۱۵ ثانیه‌ی پیش‌فرض طول می‌کشند
+const AI_TIMEOUT = 25000; // کمتر از سقف ۳۰ ثانیه‌ای waitUntil در Cloudflare؛ تایم‌اوت ۴۵ ثانیه‌ای قبلی در عمل هرگز فرصت خطا دادن نداشت، چون ورکر زودتر کشته می‌شد و کاربر هیچ جوابی نمی‌دید
+const SUMMARY_TIMEOUT = 10000; // خلاصه‌سازی کار فرعی است و نباید مسیر جواب اصلی را معطل کند
 
-async function callAIProvider(userId, modelKey, messages, env, userEndpoint) {
+async function callAIProvider(userId, modelKey, messages, env, userEndpoint, opts = {}) {
+  const timeoutMs = opts.timeoutMs || AI_TIMEOUT;
+  const maxTokens = opts.maxTokens || MAX_TOKENS;
   const modelInfo = await findModel(userId, modelKey, env);
   const providerInfo = await getProviderInfo(userId, modelInfo.provider, env);
   if (!providerInfo) {
@@ -616,8 +603,8 @@ async function callAIProvider(userId, modelKey, messages, env, userEndpoint) {
     const res = await fetchWithTimeout(userEndpoint, {
       method: "POST",
       headers: { Authorization: `Bearer ${userKey}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ model: modelInfo.id, messages, max_tokens: MAX_TOKENS })
-    }, AI_TIMEOUT);
+      body: JSON.stringify({ model: modelInfo.id, messages, max_tokens: maxTokens })
+    }, timeoutMs);
     if (!res.ok) {
       const errText = await res.text().catch(() => "");
       throw new Error(`اندپوینت اختصاصی خطا داد (کد ${res.status}): ${errText.slice(0, 200)}`);
@@ -630,33 +617,45 @@ async function callAIProvider(userId, modelKey, messages, env, userEndpoint) {
 
   if (providerInfo.type === "google") {
     if (!apiKey) throw new Error("کلید API گوگل تنظیم نشده است.");
-    const endpoint = providerInfo.chat_endpoint.replace("{model}", modelInfo.id).replace("{key}", apiKey);
-    const systemMsg = messages.find(m => m.role === "system");
-    const contents = messages
-      .filter(m => m.role !== "system")
-      .map(m => ({ role: m.role === "assistant" ? "model" : "user", parts: toGeminiParts(m.content) }));
-
-    const payload = {
-      contents,
-      generationConfig: { maxOutputTokens: MAX_TOKENS },
-      ...(systemMsg && { system_instruction: { parts: [{ text: typeof systemMsg.content === "string" ? systemMsg.content : "" }] } })
-    };
-
-    const res = await fetchWithTimeout(endpoint, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload)
-    }, AI_TIMEOUT);
-    if (!res.ok) {
+    // مسیر استاندارد OpenAI: همان messages (با system و نقش‌های user/assistant) و
+    // همان پاسخ choices[0].message.content؛ آدرس نیتیو config.js در اینجا استفاده نمی‌شود.
+    // نام مدل در این مسیر نباید پیشوند "models/" داشته باشد.
+    const modelId = String(modelInfo.id || "").replace(/^models\//, "");
+    // 503 گوگل (UNAVAILABLE) یعنی خودِ مدل موقتاً زیر بار ترافیک است، نه خطای
+    // کلید یا کد ما؛ پس تا ۲ بار دیگر با فاصله (۱ و ۲ ثانیه) دوباره تلاش می‌کنیم.
+    // فقط خطاهای موقتی سرور (500/502/503/504) retry می‌شوند، نه 400/401/403/404.
+    const RETRYABLE = new Set([500, 502, 503, 504]);
+    let lastErrText = "";
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const res = await fetchWithTimeout(GOOGLE_OPENAI_ENDPOINT, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
+        body: JSON.stringify({ model: modelId, messages, max_tokens: maxTokens })
+      }, timeoutMs);
+      if (res.ok) {
+        const data = await res.json();
+        if (data.error) throw new Error(data.error.message || "خطای گوگل API");
+        return data.choices?.[0]?.message?.content || "پاسخی از گوگل دریافت نشد.";
+      }
       if (res.status === 429) {
         throw new Error("سهمیه‌ی رایگان کلید API گوگل شما تمام شده. کمی صبر کنید یا Billing را روی پروژه‌ی گوگل‌کلاود فعال کنید.");
       }
-      const errText = await res.text().catch(() => "");
-      throw new Error(`خطای گوگل API (کد ${res.status}): ${errText.slice(0, 200)}`);
+      lastErrText = await res.text().catch(() => "");
+      if (RETRYABLE.has(res.status) && attempt < 2) {
+        console.error(`Google API ${res.status} (attempt ${attempt + 1}/3), retrying...`);
+        await new Promise(r => setTimeout(r, 1000 * (attempt + 1)));
+        continue;
+      }
+      // پیام خطای گوگل معمولاً JSON است؛ متن خام آن را به کاربر نشان نمی‌دهیم،
+      // فقط پیام خوانا را برمی‌گردانیم (برای 503: ترافیک بالای مدل).
+      let detail = "";
+      try { detail = JSON.parse(lastErrText)?.error?.message || ""; } catch { detail = ""; }
+      if (res.status === 503) {
+        throw new Error("مدل گوگل فعلاً به‌خاطر ترافیک بالا در دسترس نیست (کد 503). لطفاً چند ثانیه دیگر دوباره امتحان کنید.");
+      }
+      throw new Error(`خطای گوگل API (کد ${res.status})${detail ? ": " + detail.slice(0, 200) : ""}`);
     }
-    const data = await res.json();
-    if (data.error) throw new Error(data.error.message || "خطای گوگل API");
-    return data.candidates?.[0]?.content?.parts?.[0]?.text || "پاسخی از گوگل دریافت نشد.";
+    throw new Error("مدل گوگل فعلاً به‌خاطر ترافیک بالا در دسترس نیست (کد 503). لطفاً چند ثانیه دیگر دوباره امتحان کنید.");
   }
 
   const headers = { "Content-Type": "application/json" };
@@ -665,8 +664,8 @@ async function callAIProvider(userId, modelKey, messages, env, userEndpoint) {
   const res = await fetchWithTimeout(providerInfo.chat_endpoint, {
     method: "POST",
     headers,
-    body: JSON.stringify({ model: modelInfo.id, messages, max_tokens: MAX_TOKENS })
-  }, AI_TIMEOUT);
+    body: JSON.stringify({ model: modelInfo.id, messages, max_tokens: maxTokens })
+  }, timeoutMs);
   if (!res.ok) {
     if (res.status === 429) {
       throw new Error(`سهمیه/نرخ درخواست پروایدر ${modelInfo.provider} تمام شده. کمی صبر کنید و دوباره امتحان کنید.`);
@@ -763,6 +762,9 @@ async function getModelsKeyboard(userId, env) {
 // مدل ثابت و سبک برای خلاصه‌سازی تاریخچه (مستقل از مدلی که کاربر برای چت انتخاب کرده)
 const SUMMARY_MODEL_KEY = getModelKey(config.models[0]);
 const HISTORY_LIMIT = 10;
+const SUMMARY_MAX_CHARS = 2000;  // سقف طول خلاصهٔ غلتان (جلوگیری از رشد بی‌کنترل)
+const MESSAGE_MAX_CHARS = 1500;  // سقف طول هر پیامِ ذخیره‌شده در تاریخچه
+const CONTEXT_RETRY_WINDOW = 4;  // پنجرهٔ کوچک‌تر برای تلاش مجدد پس از خطای طول زمینه
 
 function messageToPlainText(m) {
   if (typeof m.content === "string") return m.content;
@@ -771,6 +773,48 @@ function messageToPlainText(m) {
     return textPart?.text || "[تصویر]";
   }
   return "";
+}
+
+function truncateText(s, maxLen) {
+  s = String(s ?? "");
+  return s.length > maxLen ? s.slice(0, maxLen) + "…" : s;
+}
+
+function normalizeStoredContent(content, maxLen) {
+  if (typeof content === "string") return truncateText(content, maxLen);
+  if (Array.isArray(content)) {
+    return content.map(p => (p.type === "text" ? { ...p, text: truncateText(p.text || "", maxLen) } : p));
+  }
+  return content;
+}
+
+function isContextOverflowError(msg) {
+  return /context[_\s-]?length[_\s-]?exceeded|context length|maximum context|context window|prompt.{0,30}(too long|too large)|input.{0,20}(too long|limit)|token.{0,20}(limit|exceed)|max_tokens|maximum.{0,10}tokens|content.{0,10}length|request.{0,20}too large|\(کد 400\)|\(کد 413\)/i.test(msg || "");
+}
+
+// تاریخچه‌ای که به پروایدر فرستاده می‌شود همیشه باید با پیام کاربر شروع شود و
+// نقش‌ها یکی‌درمیون باشند. بعد از slice(-10) پیام اول معمولاً assistant است
+// (از تبادل ششم به بعد) و پروایدرهای سخت‌گیر همان را با ۴۰۰ رد می‌کنند؛ برای
+// پروایدرهای OpenAI-compatible هم حذف پیام اولِ assistant بی‌ضرر است.
+function sanitizeHistoryForProvider(history) {
+  const out = [];
+  for (const m of history) {
+    if (!m || typeof m.role !== "string") continue;
+    if (!out.length && m.role !== "user") continue;
+    const prev = out[out.length - 1];
+    if (prev && prev.role === m.role && typeof prev.content === "string" && typeof m.content === "string") {
+      prev.content = prev.content + "\n\n" + m.content;
+      continue;
+    }
+    out.push({ ...m });
+  }
+  return out;
+}
+
+function buildSystemPrompt(summaryText) {
+  return summaryText
+    ? `شما یک دستیار هوشمند و مفید هستید که به فارسی پاسخ می‌دهید.\nخلاصه‌ی گفتگوی قبلی:\n${summaryText}`
+    : "شما یک دستیار هوشمند و مفید هستید که به فارسی پاسخ می‌دهید.";
 }
 
 // پیام‌های قدیمی که در حال حذف شدن از تاریخچه‌اند را با خلاصه‌ی قبلی ترکیب می‌کند.
@@ -794,8 +838,9 @@ async function summarizeHistory(userId, previousSummary, oldMessages, env) {
   ];
 
   try {
-    const result = await callAIProvider(userId, SUMMARY_MODEL_KEY, prompt, env, null);
-    return result?.trim() || previousSummary;
+    const result = await callAIProvider(userId, SUMMARY_MODEL_KEY, prompt, env, null, { timeoutMs: SUMMARY_TIMEOUT });
+    const trimmed = result?.trim() || previousSummary;
+    return truncateText(trimmed, SUMMARY_MAX_CHARS);
   } catch (err) {
     console.error("summarizeHistory failed:", err.message);
     return previousSummary;
@@ -810,7 +855,7 @@ async function translateToEnglish(userId, text, env) {
       { role: "system", content: "متن زیر را به انگلیسیِ کوتاه و مناسب برای موتور جستجو ترجمه کن. فقط ترجمه را برگردان، بدون هیچ توضیح اضافه." },
       { role: "user", content: text }
     ];
-    const result = await callAIProvider(userId, SUMMARY_MODEL_KEY, prompt, env, null);
+    const result = await callAIProvider(userId, SUMMARY_MODEL_KEY, prompt, env, null, { timeoutMs: SUMMARY_TIMEOUT });
     return result?.trim() || text;
   } catch (err) {
     console.error("translateToEnglish failed:", err.message);
@@ -870,7 +915,7 @@ async function synthesizeSearchAnswer(userId, originalQuery, results, env) {
   const sources = results.map(r => ({ uri: r.url, title: r.title }));
 
   try {
-    const answer = await callAIProvider(userId, SUMMARY_MODEL_KEY, prompt, env, null);
+    const answer = await callAIProvider(userId, SUMMARY_MODEL_KEY, prompt, env, null, { timeoutMs: SUMMARY_TIMEOUT });
     return { answer: answer?.trim() || "پاسخی تولید نشد.", sources };
   } catch (err) {
     console.error("synthesizeSearchAnswer failed:", err.message);
@@ -1241,17 +1286,19 @@ bot.on(["message:text", "message:photo", "message:document", "message:voice", "m
 
       if (!text && !ctx.message.photo) return;
 
-      recentMessages.push({ role: "user", content: userContent });
+      recentMessages.push({ role: "user", content: normalizeStoredContent(userContent, MESSAGE_MAX_CHARS) });
 
-      if (recentMessages.length > HISTORY_LIMIT) {
-        const overflow = recentMessages.slice(0, recentMessages.length - HISTORY_LIMIT);
-        summary = await summarizeHistory(userId, summary, overflow, ctx.env);
-      }
-      const trimmedHistory = recentMessages.slice(-HISTORY_LIMIT);
+      // خلاصه‌سازی دیگر قبل از جواب اصلی انجام نمی‌شود (علت اصلی سکوت ربات بود:
+      // دو تماس LLM پشت‌سرهم + سقف ۳۰ ثانیه‌ای waitUntil در Cloudflare). پیام‌های
+      // سرریز بعد از فرستادن جواب خلاصه می‌شوند؛ اگر آن مرحله نرسید، فقط خلاصه
+      // عقب می‌ماند، نه جواب کاربر.
+      const overflowMessages = recentMessages.length > HISTORY_LIMIT
+        ? recentMessages.slice(0, recentMessages.length - HISTORY_LIMIT)
+        : [];
+      const trimmedHistory = sanitizeHistoryForProvider(recentMessages.slice(-HISTORY_LIMIT));
 
-      const systemPrompt = summary
-        ? `شما یک دستیار هوشمند و مفید هستید که به فارسی پاسخ می‌دهید.\nخلاصه‌ی گفتگوی قبلی:\n${summary}`
-        : "شما یک دستیار هوشمند و مفید هستید که به فارسی پاسخ می‌دهید.";
+      const safeSummary = truncateText(summary, SUMMARY_MAX_CHARS);
+      const systemPrompt = buildSystemPrompt(safeSummary);
 
       const messagesToSend = [
         { role: "system", content: systemPrompt },
@@ -1264,22 +1311,60 @@ bot.on(["message:text", "message:photo", "message:document", "message:voice", "m
       try {
         aiReply = await callAIProvider(userId, selectedModel, messagesToSend, ctx.env, row?.custom_endpoint);
       } catch (err) {
-        console.error("callAIProvider error:", err);
-        return ctx.reply(`❌ خطا در دریافت پاسخ:\n${err.message || "خطای ناشناخته"}`);
+        const firstErr = err?.message || "خطای ناشناخته";
+        // تلاش مجددِ واقعی: خلاصه را هم حذف می‌کنیم (در نسخه‌ی قبلی خلاصه نگه داشته
+        // می‌شد و خودش می‌توانست علت سرریز باشد)، فقط آخرین پیام‌ها را می‌فرستیم و
+        // max_tokens را کم می‌کنیم تا خروجیِ رزروشده هم جا شود.
+        if (isContextOverflowError(firstErr) && trimmedHistory.length > 1) {
+          try {
+            const retryHistory = sanitizeHistoryForProvider(recentMessages.slice(-CONTEXT_RETRY_WINDOW));
+            aiReply = await callAIProvider(userId, selectedModel, [
+              { role: "system", content: buildSystemPrompt("") },
+              ...retryHistory
+            ], ctx.env, row?.custom_endpoint, { maxTokens: 1024 });
+          } catch (err2) {
+            console.error("callAIProvider retry error:", err2);
+            return ctx.reply(`❌ خطا در دریافت پاسخ:\n${err2?.message || firstErr}\n\n💡 گفتگو بیش از حد طولانی شده؛ با دستور /clear حافظه را پاک کنید.`);
+          }
+        } else {
+          console.error("callAIProvider error:", err);
+          return ctx.reply(`❌ خطا در دریافت پاسخ:\n${firstErr}${isContextOverflowError(firstErr) ? "\n💡 گفتگو بیش از حد طولانی شده؛ با دستور /clear حافظه را پاک کنید." : ""}`);
+        }
       }
 
-      recentMessages[recentMessages.length - 1].content = historyNote || (ctx.message.photo ? (ctx.message.caption || "ارسال تصویر") : text);
-      recentMessages.push({ role: "assistant", content: aiReply });
-      const finalHistory = recentMessages.slice(-HISTORY_LIMIT);
-      const encryptedMessages = await encryptText(JSON.stringify(finalHistory), ctx.env.ENCRYPTION_KEY);
-      const encryptedSummary = await encryptText(summary, ctx.env.ENCRYPTION_KEY);
-
-      await ctx.env.DB.prepare(
-        `INSERT INTO user_memory (user_id, selected_model, recent_messages, summary) VALUES (?, ?, ?, ?)
-         ON CONFLICT(user_id) DO UPDATE SET recent_messages = excluded.recent_messages, summary = excluded.summary`
-      ).bind(userId, selectedModel, encryptedMessages, encryptedSummary).run();
-
+      // اول جواب را به کاربر می‌فرستیم تا حتی اگر مراحل بعدی (خلاصه‌سازی/ذخیره)
+      // به سقف زمانی ورکر خوردند، کاربر جوابش را گرفته باشد.
       await replySmart(ctx, aiReply);
+
+      // ذخیره‌ی تاریخچه و خلاصه، جدا از خلاصه‌سازیِ سرریز: اول تاریخچه ذخیره می‌شود،
+      // بعد خلاصه به‌روز می‌شود. خطا در این مرحله دیگر به کاربر نشان داده نمی‌شود،
+      // چون جواب را گرفته است؛ فقط در لاگ ثبت می‌شود.
+      try {
+        recentMessages[recentMessages.length - 1].content = truncateText(
+          historyNote || (ctx.message.photo ? (ctx.message.caption || "ارسال تصویر") : text),
+          MESSAGE_MAX_CHARS
+        );
+        recentMessages.push({ role: "assistant", content: truncateText(aiReply, MESSAGE_MAX_CHARS) });
+        const finalHistory = recentMessages.slice(-HISTORY_LIMIT);
+        const encryptedMessages = await encryptText(JSON.stringify(finalHistory), ctx.env.ENCRYPTION_KEY);
+        const encryptedSummary = await encryptText(safeSummary, ctx.env.ENCRYPTION_KEY);
+
+        await ctx.env.DB.prepare(
+          `INSERT INTO user_memory (user_id, selected_model, recent_messages, summary) VALUES (?, ?, ?, ?)
+           ON CONFLICT(user_id) DO UPDATE SET recent_messages = excluded.recent_messages, summary = excluded.summary`
+        ).bind(userId, selectedModel, encryptedMessages, encryptedSummary).run();
+
+        if (overflowMessages.length) {
+          const newSummary = await summarizeHistory(userId, summary, overflowMessages, ctx.env);
+          if (newSummary && newSummary !== summary) {
+            const encryptedNewSummary = await encryptText(truncateText(newSummary, SUMMARY_MAX_CHARS), ctx.env.ENCRYPTION_KEY);
+            await ctx.env.DB.prepare("UPDATE user_memory SET summary = ? WHERE user_id = ?")
+              .bind(encryptedNewSummary, userId).run();
+          }
+        }
+      } catch (err) {
+        console.error("post-reply save failed:", err.message);
+      }
     } catch (err) {
       console.error("message handler error:", err);
       await ctx.reply(`❌ خطای غیرمنتظره: ${err.message || "خطای ناشناخته"}`).catch(() => {});
@@ -1353,6 +1438,7 @@ export default {
       const okPath = url.pathname === `/${secret}`;
       const okHeader = request.headers.get("X-Telegram-Bot-Api-Secret-Token") === secret;
       if (!okPath && !okHeader) {
+        console.error("webhook secret mismatch: request path/header does not match WEBHOOK_SECRET");
         return new Response("Unauthorized", { status: 401 });
       }
     }
