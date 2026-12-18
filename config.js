@@ -28,7 +28,7 @@ const config = {
   },
   
   "models": [
-    { "name": "Google *gemini-4-hydrogen", "id": "gemini-4-hydrogen", "provider": "google", "capability": "chat", "rps": 0.25 },
+    { "name": "Google *gemini-flash-lite-latest", "id": "gemini-flash-lite-latest", "provider": "google", "capability": "chat", "rps": 0.08 },
  
     { "name": "Openr *openrouter free", "id": "openrouter/free", "provider": "openrouter", "capability": "chat", "rps": null },
        
